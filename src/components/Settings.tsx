@@ -1,15 +1,15 @@
 import { useState, useEffect } from 'react';
-import { Settings as SettingsIcon, Save, RotateCcw } from 'lucide-react';
+import { Settings as SettingsIcon, Save, RotateCcw, Wifi, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
+import { getApiBaseUrl, getDefaultApiBaseUrl, testNodeConnection, type NodeInfo } from '../api/client';
 
-const DEFAULT_API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
 const API_URL_STORAGE_KEY = 'cyberfly_api_url';
 
 export function getApiUrl(): string {
-  return localStorage.getItem(API_URL_STORAGE_KEY) || DEFAULT_API_URL;
+  return getApiBaseUrl();
 }
 
 export function setApiUrl(url: string): void {
-  localStorage.setItem(API_URL_STORAGE_KEY, url);
+  localStorage.setItem(API_URL_STORAGE_KEY, url.trim().replace(/\/+$/, ''));
 }
 
 export function resetApiUrl(): void {
@@ -22,11 +22,15 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
+  const defaultUrl = getDefaultApiBaseUrl();
   const [apiUrl, setApiUrlState] = useState(getApiUrl());
   const [saved, setSaved] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [probeResult, setProbeResult] = useState<{ ok: boolean; node?: NodeInfo; error?: string } | null>(null);
 
   useEffect(() => {
     setApiUrlState(getApiUrl());
+    setProbeResult(null);
   }, [isOpen]);
 
   const handleSave = () => {
@@ -34,76 +38,145 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     setSaved(true);
     setTimeout(() => {
       setSaved(false);
-      window.location.reload(); // Reload to apply new API URL
-    }, 1000);
+      window.location.reload();
+    }, 800);
   };
 
   const handleReset = () => {
     resetApiUrl();
-    setApiUrlState(DEFAULT_API_URL);
+    setApiUrlState(defaultUrl);
+    setProbeResult(null);
     setSaved(true);
     setTimeout(() => {
       setSaved(false);
       window.location.reload();
-    }, 1000);
+    }, 800);
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setProbeResult(null);
+    try {
+      const node = await testNodeConnection(apiUrl);
+      setProbeResult({ ok: true, node });
+    } catch (err) {
+      setProbeResult({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach GraphQL endpoint',
+      });
+    } finally {
+      setTesting(false);
+    }
   };
 
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-      <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl p-6 w-full max-w-md">
+    <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="glass dark:glass-dark border border-white/30 dark:border-white/10 rounded-2xl shadow-2xl p-6 w-full max-w-lg">
         <div className="flex items-center justify-between mb-6">
-          <div className="flex items-center gap-2">
-            <SettingsIcon className="text-blue-600" size={24} />
-            <h2 className="text-2xl font-bold text-gray-900 dark:text-white">
-              Settings
-            </h2>
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-cyan-500/15 border border-cyan-400/30">
+              <SettingsIcon className="text-cyan-500 dark:text-cyan-400" size={20} />
+            </div>
+            <div>
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">
+                Node Connection Settings
+              </h2>
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                Point this dashboard to any CyberFly Rust node
+              </p>
+            </div>
           </div>
           <button
             onClick={onClose}
-            className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+            aria-label="Close settings"
+            className="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 hover:bg-white/40 dark:hover:bg-white/10 transition"
           >
-            ✕
+            <X className="w-5 h-5" />
           </button>
         </div>
 
         <div className="space-y-4">
           <div>
             <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-              API Base URL
+              Node API Base URL
             </label>
-            <input
-              type="text"
-              value={apiUrl}
-              onChange={(e) => setApiUrlState(e.target.value)}
-              placeholder="http://localhost:8080"
-              className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-            />
-            <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-              Default: {DEFAULT_API_URL}
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={apiUrl}
+                onChange={(e) => {
+                  setApiUrlState(e.target.value);
+                  setProbeResult(null);
+                }}
+                placeholder="http://localhost:31003"
+                className="flex-1 px-3.5 py-2.5 border border-gray-300 dark:border-gray-600 rounded-xl bg-white/80 dark:bg-gray-800/80 text-gray-900 dark:text-white font-mono text-sm focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
+              />
+              <button
+                type="button"
+                onClick={handleTest}
+                disabled={testing || !apiUrl.trim()}
+                className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 text-sm font-medium transition"
+              >
+                {testing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wifi className="w-4 h-4" />}
+                Test
+              </button>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-gray-400 mt-1.5 font-mono">
+              Auto-detected default: {defaultUrl}
             </p>
           </div>
 
-          <div className="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 p-3 rounded-lg">
-            <p className="text-sm text-blue-800 dark:text-blue-400">
-              ℹ️ Changing the API URL requires a page reload to take effect.
+          {probeResult && (
+            <div
+              className={`p-3 rounded-xl border text-sm flex items-start gap-2.5 ${
+                probeResult.ok
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300'
+              }`}
+            >
+              {probeResult.ok ? (
+                <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              )}
+              <div className="min-w-0">
+                {probeResult.ok && probeResult.node ? (
+                  <>
+                    <div className="font-semibold">
+                      Connected ({probeResult.node.health.toUpperCase()} · {probeResult.node.connectedPeers} peers)
+                    </div>
+                    <div className="font-mono text-xs truncate opacity-85">
+                      Node ID: {probeResult.node.nodeId}
+                    </div>
+                  </>
+                ) : (
+                  <div>{probeResult.error}</div>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-blue-500/10 border border-blue-400/30 p-3 rounded-xl">
+            <p className="text-xs text-blue-700 dark:text-blue-300">
+              GraphQL requests target <code className="font-mono">{apiUrl.replace(/\/+$/, '')}/graphql</code>. Saving reloads to reset cached queries.
             </p>
           </div>
 
           {saved && (
-            <div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 p-3 rounded-lg">
-              <p className="text-sm text-green-800 dark:text-green-400">
-                ✓ Settings saved! Reloading...
+            <div className="bg-emerald-500/10 border border-emerald-400/30 p-3 rounded-xl">
+              <p className="text-sm text-emerald-700 dark:text-emerald-300 font-medium">
+                Settings saved! Reloading...
               </p>
             </div>
           )}
 
-          <div className="flex gap-3 pt-4">
+          <div className="flex gap-3 pt-2">
             <button
               onClick={handleSave}
               disabled={saved}
-              className="flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-400 transition"
+              className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-semibold rounded-xl hover:opacity-90 disabled:opacity-50 transition"
             >
               <Save size={16} />
               Save & Reload
@@ -111,7 +184,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
             <button
               onClick={handleReset}
               disabled={saved}
-              className="flex items-center justify-center gap-2 px-4 py-2 bg-gray-600 text-white rounded-lg hover:bg-gray-700 disabled:bg-gray-400 transition"
+              className="flex items-center justify-center gap-2 px-4 py-2.5 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-700/60 disabled:opacity-50 transition"
             >
               <RotateCcw size={16} />
               Reset

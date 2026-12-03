@@ -1,5 +1,5 @@
-import { useQuery } from '@tanstack/react-query';
-import { Activity, Network, Copy, Check, Server, Clock, TrendingUp, Coins, RefreshCw, Search, Zap } from 'lucide-react';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Activity, Network, Copy, Check, Server, Clock, TrendingUp, Coins, RefreshCw, Search, Zap, ShieldCheck, HardDrive, Globe, ArrowUpDown } from 'lucide-react';
 import { 
   PieChart, 
   Pie, 
@@ -7,12 +7,22 @@ import {
   ResponsiveContainer, 
   Tooltip as RechartsTooltip 
 } from 'recharts';
-import { getNodeInfo, getDiscoveredPeers } from '../api/client';
+import {
+  getNodeInfo,
+  getDiscoveredPeers,
+  getHealth,
+  getPeerMeshSummary,
+  getPeerDetails,
+  getNetworkResilienceSummary,
+  dialPeer,
+} from '../api/client';
 import { getAPY, getStakeStats } from '../services/kadena';
 import { useState, useMemo } from 'react';
 
 export default function Dashboard() {
   const [peerSearch, setPeerSearch] = useState('');
+  const [dialStatus, setDialStatus] = useState<Record<string, { ok: boolean; msg: string }>>({});
+  const queryClient = useQueryClient();
 
   const {
     data: nodeInfo,
@@ -35,6 +45,48 @@ export default function Dashboard() {
     refetchInterval: 5000,
   });
 
+  const { data: peerDetails = [] } = useQuery({
+    queryKey: ['peerDetails'],
+    queryFn: getPeerDetails,
+    refetchInterval: 5000,
+    retry: 0,
+  });
+
+  const { data: health } = useQuery({
+    queryKey: ['health'],
+    queryFn: getHealth,
+    refetchInterval: 5000,
+    retry: 0,
+  });
+
+  const { data: meshSummary } = useQuery({
+    queryKey: ['peerMeshSummary'],
+    queryFn: getPeerMeshSummary,
+    refetchInterval: 5000,
+    retry: 0,
+  });
+
+  const { data: resilience } = useQuery({
+    queryKey: ['networkResilienceSummary'],
+    queryFn: getNetworkResilienceSummary,
+    refetchInterval: 5000,
+    retry: 0,
+  });
+
+  const dialMutation = useMutation({
+    mutationFn: dialPeer,
+    onSuccess: (res, peerId) => {
+      setDialStatus((prev) => ({ ...prev, [peerId]: { ok: res.success, msg: res.message } }));
+      queryClient.invalidateQueries({ queryKey: ['peers'] });
+      queryClient.invalidateQueries({ queryKey: ['peerDetails'] });
+      queryClient.invalidateQueries({ queryKey: ['nodeInfo'] });
+    },
+    onError: (err: unknown, peerId) => {
+      const msg = err instanceof Error ? err.message : 'Dial failed';
+      setDialStatus((prev) => ({ ...prev, [peerId]: { ok: false, msg } }));
+    },
+  });
+
   const {
     data: apy,
     isLoading: isApyLoading,
@@ -55,13 +107,27 @@ export default function Dashboard() {
     refetchInterval: 30000, // Refetch every 30 seconds
   });
 
+  const peerDetailMap = useMemo(() => {
+    const map = new Map<string, (typeof peerDetails)[number]>();
+    for (const d of peerDetails) {
+      map.set(d.peerId, d);
+    }
+    return map;
+  }, [peerDetails]);
+
   // Filter peers based on search
   const filteredPeers = useMemo(() => {
     if (!peerSearch.trim()) return peers;
-    return peers.filter(peer => 
-      peer.peerId.toLowerCase().includes(peerSearch.toLowerCase())
-    );
-  }, [peers, peerSearch]);
+    const q = peerSearch.toLowerCase();
+    return peers.filter((peer) => {
+      const detail = peerDetailMap.get(peer.peerId);
+      return (
+        peer.peerId.toLowerCase().includes(q) ||
+        (detail?.region && detail.region.toLowerCase().includes(q)) ||
+        (detail?.status && detail.status.toLowerCase().includes(q))
+      );
+    });
+  }, [peers, peerSearch, peerDetailMap]);
 
   return (
     <div className="p-4 sm:p-6 space-y-6 sm:space-y-8 text-gray-900 dark:text-gray-100">
@@ -185,10 +251,78 @@ export default function Dashboard() {
               />
               <InfoBox 
                 label="Protocol Version" 
-                value="Iroh v0.95.0" 
+                value="Iroh v1.6.0 (QUIC + Relay)" 
               />
             </div>
           </div>
+
+          {/* Live Subsystem Health & Mesh Strip */}
+          {(health || meshSummary || resilience) && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 text-sm font-semibold text-gray-700 dark:text-gray-300 uppercase tracking-wide">
+                <div className="w-1 h-4 bg-cyan-500 rounded"></div>
+                Subsystems & Iroh Mesh Telemetry
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {health && (
+                  <>
+                    <InfoBox
+                      label="Storage & Cache"
+                      value={`${health.storage.healthy ? 'Healthy' : 'Degraded'} · ${health.storage.cacheHitRate.toFixed(1)}% hit`}
+                    />
+                    <InfoBox
+                      label="CRDT Sync"
+                      value={`${health.sync.totalOperations.toLocaleString()} ops · ${health.sync.totalMerges.toLocaleString()} merges`}
+                    />
+                  </>
+                )}
+                {meshSummary && (
+                  <InfoBox
+                    label="Peer Mesh"
+                    value={`${meshSummary.connectedPeers} active · ${meshSummary.idlePeers} idle · ${meshSummary.bootstrapPeers} boot`}
+                  />
+                )}
+                {resilience && (
+                  <InfoBox
+                    label="Mesh Bandwidth"
+                    value={`↑ ${formatBytes(resilience.bandwidth.totalUploaded)} · ↓ ${formatBytes(resilience.bandwidth.totalDownloaded)}`}
+                  />
+                )}
+              </div>
+
+              {(meshSummary?.regions?.length || resilience) && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {resilience && (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-medium">
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      Breakers: {resilience.circuitBreaker.closed} closed / {resilience.circuitBreaker.open} open · Reliability {(resilience.reputation.avgReliability * 100).toFixed(0)}%
+                    </span>
+                  )}
+                  {meshSummary?.regions.slice(0, 6).map((r) => (
+                    <span
+                      key={r.region}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-400/30 font-mono"
+                    >
+                      <Globe className="w-3 h-3" />
+                      {r.region}: {r.count}
+                    </span>
+                  ))}
+                  {health && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-purple-500/10 text-purple-700 dark:text-purple-300 border border-purple-400/30 font-mono">
+                      <HardDrive className="w-3 h-3" />
+                      TTL: {health.ttl.keysWithTtl} active / {health.ttl.keysExpired} expired
+                    </span>
+                  )}
+                  {health && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-400/30 font-mono">
+                      <ArrowUpDown className="w-3 h-3" />
+                      Net: ↑ {formatBytes(health.network.bytesSent)} · ↓ {formatBytes(health.network.bytesReceived)}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -349,32 +483,64 @@ export default function Dashboard() {
                   )}
                 </div>
               ) : (
-                filteredPeers.map((peer) => (
-                  <div
-                    key={peer.peerId}
-                    className="group flex items-center justify-between p-2.5 bg-white/50 dark:bg-gray-800/50 rounded-lg hover:bg-white dark:hover:bg-gray-700/70 transition-all duration-200 border border-transparent hover:border-gray-200 dark:hover:border-gray-600"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="relative">
-                        <div className="w-2 h-2 bg-green-500 rounded-full shadow-lg shadow-green-500/50" />
-                        <div className="absolute inset-0 w-2 h-2 bg-green-500 rounded-full animate-ping opacity-75" />
+                filteredPeers.map((peer) => {
+                  const detail = peerDetailMap.get(peer.peerId);
+                  const dialInfo = dialStatus[peer.peerId];
+                  const statusColor =
+                    detail?.status === 'connected' || peer.connectionStatus.toLowerCase() === 'connected'
+                      ? 'bg-emerald-500'
+                      : detail?.status === 'idle'
+                      ? 'bg-amber-400'
+                      : 'bg-slate-400';
+                  return (
+                    <div
+                      key={peer.peerId}
+                      className="group flex flex-col gap-1.5 p-2.5 bg-white/50 dark:bg-gray-800/50 rounded-lg hover:bg-white dark:hover:bg-gray-700/70 transition-all duration-200 border border-transparent hover:border-gray-200 dark:hover:border-gray-600"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="relative flex-shrink-0">
+                            <div className={`w-2 h-2 ${statusColor} rounded-full`} />
+                          </div>
+                          <code
+                            className="text-xs font-mono text-gray-700 dark:text-gray-300 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate"
+                            title={peer.peerId}
+                          >
+                            {peer.address ? (
+                              <a href={`http://${peer.address.replace(/:\d+$/, ":31000")}`} target="_blank" rel="noopener noreferrer">{peer.peerId}</a>
+                            ) : (
+                              peer.peerId
+                            )}
+                          </code>
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          {detail?.region && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-300 font-mono">
+                              {detail.region}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => dialMutation.mutate(peer.peerId)}
+                            disabled={dialMutation.isPending && dialMutation.variables === peer.peerId}
+                            className="px-2 py-0.5 text-[11px] font-medium rounded bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 transition disabled:opacity-50"
+                            title="Dial peer via Iroh gossip ALPN"
+                          >
+                            Dial
+                          </button>
+                          <span className="text-xs text-gray-400 dark:text-gray-500 whitespace-nowrap">
+                            {formatRelativeTime(peer.lastSeen)}
+                          </span>
+                        </div>
                       </div>
-                      <code
-                        className="text-xs font-mono text-gray-700 dark:text-gray-300 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors break-all"
-                        title={peer.peerId}
-                      >
-                        {peer.address ? (
-                          <a href={`http://${peer.address.replace(/:\d+$/, ":31000")}`} target="_blank" rel="noopener noreferrer">{peer.peerId}</a>
-                        ) : (
-                          peer.peerId
-                        )}
-                      </code>
+                      {dialInfo && (
+                        <div className={`text-[11px] pl-4 ${dialInfo.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                          {dialInfo.msg}
+                        </div>
+                      )}
                     </div>
-                    <span className="text-xs text-gray-400 dark:text-gray-500 whitespace-nowrap ml-2">
-                      {formatRelativeTime(peer.lastSeen)}
-                    </span>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
             
@@ -507,6 +673,7 @@ function InfoBox({ label, value, muted }: InfoBoxProps) {
 }
 
 function formatUptime(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
@@ -514,6 +681,13 @@ function formatUptime(seconds: number): string {
   if (days > 0) return `${days}d ${hours}h`;
   if (hours > 0) return `${hours}h ${minutes}m`;
   return `${minutes}m`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 function formatRelativeTime(timestamp: string): string {

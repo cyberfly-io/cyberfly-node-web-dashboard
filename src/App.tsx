@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { BrowserRouter, Routes, Route, NavLink, useParams, useNavigate } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { LayoutDashboard, Database, Search, HardDrive, Key, Menu, X, Settings, Users, Sun, Moon, Activity, Wallet, Cloud, Network, Video, FileVideo, Brain } from 'lucide-react';
+import { getNodeInfo } from './api/client';
 import Dashboard from './components/Dashboard';
 import DataSubmit from './components/DataSubmit';
 import DataQuery from './components/DataQuery';
@@ -58,6 +59,11 @@ function AppContent() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const { account, initializeKadenaWallet, disconnectWallet, isInstalled } = useKadenaWallet();
+  const { data: liveNodeInfo, isError: isNodeOffline } = useQuery({
+    queryKey: ['nodeInfo'],
+    queryFn: getNodeInfo,
+    refetchInterval: 5000,
+  });
 
   const navigation = [
     { path: '/', name: 'Dashboard', icon: LayoutDashboard },
@@ -146,12 +152,26 @@ function AppContent() {
 
         {/* Footer */}
         <div className="absolute bottom-0 left-0 right-0 px-5 py-4 border-t border-white/40 dark:border-white/10 bg-white/30 dark:bg-ink-950/40 backdrop-blur-xl">
-          <div className="flex items-center gap-2 mb-2">
-            <span className="neon-dot" />
-            <span className="text-[11px] uppercase tracking-[0.18em] font-semibold text-ink-700 dark:text-ink-200">Rust Core Online</span>
+          <div className="flex items-center gap-2 mb-1.5">
+            <span
+              className={`inline-block w-2.5 h-2.5 rounded-full ${
+                isNodeOffline
+                  ? 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]'
+                  : liveNodeInfo?.health === 'healthy'
+                  ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                  : 'bg-amber-400 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.8)]'
+              }`}
+            />
+            <span className="text-[11px] uppercase tracking-[0.18em] font-semibold text-ink-700 dark:text-ink-200">
+              {isNodeOffline
+                ? 'Node Offline'
+                : liveNodeInfo
+                ? `Core ${liveNodeInfo.health}`
+                : 'Connecting…'}
+            </span>
           </div>
           <div className="text-[11px] text-ink-500 dark:text-ink-400 font-mono">
-            v0.1.0 · Iroh + Sled
+            Iroh v1.6 · Sled{liveNodeInfo ? ` · ${liveNodeInfo.connectedPeers}p` : ''}
           </div>
         </div>
       </aside>

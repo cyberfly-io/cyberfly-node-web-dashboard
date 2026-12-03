@@ -20,9 +20,10 @@ import {
   Server,
   HardDrive,
   Cpu,
-  BarChart3
+  BarChart3,
+  Network
 } from 'lucide-react';
-import { getApiBaseUrl } from '../api/client';
+import { getNetworkResilienceSummary, graphqlQuery } from '../api/client';
 
 interface MetricData {
   storageReads: number;
@@ -57,49 +58,43 @@ export default function Metrics() {
   const { data: metrics } = useQuery<MetricData>({
     queryKey: ['metrics'],
     queryFn: async () => {
-      const apiUrl = getApiBaseUrl();
-      const response = await fetch(`${apiUrl}/graphql`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          query: `
-            query {
-              getMetrics {
-                storageReads
-                storageWrites
-                storageDeletes
-                cacheHits
-                cacheMisses
-                cacheHotHits
-                cacheWarmHits
-                cacheSizeHot
-                cacheSizeWarm
-                readLatencyAvg
-                writeLatencyAvg
-                deleteLatencyAvg
-                graphqlRequests
-                graphqlErrors
-              }
-            }
-          `,
-        }),
-      });
+      const result = await graphqlQuery<{ getMetrics: {
+        storageReads: number;
+        storageWrites: number;
+        storageDeletes: number;
+        cacheHits: number;
+        cacheMisses: number;
+        cacheHotHits: number;
+        cacheWarmHits: number;
+        cacheSizeHot: number;
+        cacheSizeWarm: number;
+        readLatencyAvg: number;
+        writeLatencyAvg: number;
+        deleteLatencyAvg: number;
+        graphqlRequests: number;
+        graphqlErrors: number;
+      } }>(`
+        query {
+          getMetrics {
+            storageReads
+            storageWrites
+            storageDeletes
+            cacheHits
+            cacheMisses
+            cacheHotHits
+            cacheWarmHits
+            cacheSizeHot
+            cacheSizeWarm
+            readLatencyAvg
+            writeLatencyAvg
+            deleteLatencyAvg
+            graphqlRequests
+            graphqlErrors
+          }
+        }
+      `);
 
-      if (!response.ok) {
-        throw new Error('Failed to fetch metrics');
-      }
-
-      const result = await response.json();
-      console.log('Metrics response:', result);
-      
-      if (result.errors) {
-        console.error('GraphQL errors:', result.errors);
-        throw new Error(result.errors[0].message);
-      }
-      
-      const data = result.data.getMetrics;
+      const data = result.getMetrics;
 
       return {
         storageReads: data.storageReads,
@@ -119,6 +114,13 @@ export default function Metrics() {
       };
     },
     refetchInterval: autoRefresh ? 2000 : false,
+  });
+
+  const { data: resilience } = useQuery({
+    queryKey: ['networkResilienceSummary'],
+    queryFn: getNetworkResilienceSummary,
+    refetchInterval: autoRefresh ? 4000 : false,
+    retry: 0,
   });
 
   // Update history for charts
@@ -338,6 +340,60 @@ export default function Metrics() {
         </MetricPanel>
       </div>
 
+      {/* Iroh P2P Bandwidth & Resilience Summary */}
+      {resilience && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <MetricPanel title="P2P Bandwidth" icon={<Network className="w-5 h-5 text-cyan-500" />}>
+            <div className="space-y-2 text-sm">
+              <div className="flex justify-between">
+                <span className="text-gray-600 dark:text-gray-400">Uploaded</span>
+                <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                  {formatBytes(resilience.bandwidth.totalUploaded)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-600 dark:text-gray-400">Downloaded</span>
+                <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                  {formatBytes(resilience.bandwidth.totalDownloaded)}
+                </span>
+              </div>
+            </div>
+          </MetricPanel>
+          <MetricPanel title="Circuit Breakers" icon={<Zap className="w-5 h-5 text-emerald-500" />}>
+            <div className="space-y-2 text-sm">
+              <div className="flex justify-between">
+                <span className="text-gray-600 dark:text-gray-400">Closed (Healthy)</span>
+                <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                  {resilience.circuitBreaker.closed}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-600 dark:text-gray-400">Open / Half-Open</span>
+                <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">
+                  {resilience.circuitBreaker.open} / {resilience.circuitBreaker.halfOpen}
+                </span>
+              </div>
+            </div>
+          </MetricPanel>
+          <MetricPanel title="Peer Reputation" icon={<Activity className="w-5 h-5 text-violet-500" />}>
+            <div className="space-y-2 text-sm">
+              <div className="flex justify-between">
+                <span className="text-gray-600 dark:text-gray-400">Avg Reliability</span>
+                <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                  {(resilience.reputation.avgReliability * 100).toFixed(1)}%
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-600 dark:text-gray-400">Avg Score / Banned</span>
+                <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                  {resilience.reputation.avgScore.toFixed(1)} · {resilience.reputation.bannedPeers} banned
+                </span>
+              </div>
+            </div>
+          </MetricPanel>
+        </div>
+      )}
+
       {/* Charts Visualization */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Storage Activity Chart */}
@@ -516,11 +572,20 @@ interface MetricRowProps {
   badge?: string;
 }
 
+const COLOR_CLASSES: Record<string, string> = {
+  blue: 'bg-blue-500',
+  green: 'bg-green-500',
+  red: 'bg-red-500',
+  orange: 'bg-orange-500',
+  yellow: 'bg-yellow-500',
+  gray: 'bg-gray-500',
+};
+
 function MetricRow({ label, value, color, percentage, badge }: MetricRowProps) {
   return (
     <div className="flex items-center justify-between">
       <div className="flex items-center gap-3">
-        <div className={`w-3 h-3 rounded-full bg-${color}-500`}></div>
+        <div className={`w-3 h-3 rounded-full ${COLOR_CLASSES[color] ?? 'bg-blue-500'}`}></div>
         <span className="text-sm text-gray-700 dark:text-gray-300">{label}</span>
       </div>
       <div className="flex items-center gap-3">
@@ -555,12 +620,19 @@ function LatencyBar({ label, value, color }: LatencyBarProps) {
       </div>
       <div className="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-2">
         <div
-          className={`bg-${color}-500 h-2 rounded-full transition-all duration-300`}
+          className={`${COLOR_CLASSES[color] ?? 'bg-blue-500'} h-2 rounded-full transition-all duration-300`}
           style={{ width: `${percentage}%` }}
         ></div>
       </div>
     </div>
   );
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 

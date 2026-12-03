@@ -15,36 +15,57 @@ function getHost(): string {
   }
 }
 
-// Get API URL from localStorage or construct from host
-export function getApiBaseUrl(): string {
-  const stored = localStorage.getItem('cyberfly_api_url');
-  if (stored) {
-    // Remove trailing slash to prevent double slashes in URL construction
-    return stored.replace(/\/+$/, '');
+export function getDefaultApiBaseUrl(): string {
+  const envUrl = import.meta.env.VITE_API_URL as string | undefined;
+  if (envUrl && envUrl.trim()) {
+    return envUrl.trim().replace(/\/+$/, '');
   }
-
   const host = getHost();
-  const protocol = window.location.protocol; // Get the current protocol
+  const protocol = window.location.protocol;
   return `${protocol}//${host}`;
 }
 
-const API_BASE_URL = getApiBaseUrl();
+// Get API URL from localStorage or construct from host
+export function getApiBaseUrl(): string {
+  const stored = localStorage.getItem('cyberfly_api_url');
+  if (stored && stored.trim()) {
+    // Remove trailing slash to prevent double slashes in URL construction
+    return stored.trim().replace(/\/+$/, '');
+  }
 
-// Use relative path for local development (Vite proxy) or full URL for production
-const isLocalDev = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-const GRAPHQL_ENDPOINT = isLocalDev ? '/graphql' : `${API_BASE_URL}/graphql`;
+  return getDefaultApiBaseUrl();
+}
+
+export function getGraphqlEndpoint(): string {
+  const stored = localStorage.getItem('cyberfly_api_url');
+  if (stored && stored.trim()) {
+    return `${stored.trim().replace(/\/+$/, '')}/graphql`;
+  }
+  const isLocalDev = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  return isLocalDev ? '/graphql' : `${getApiBaseUrl()}/graphql`;
+}
 
 const axiosInstance = axios.create({
-  baseURL: API_BASE_URL,
+  baseURL: getApiBaseUrl(),
   timeout: 30000,
   headers: {
     'Content-Type': 'application/json',
   },
 });
 
+axiosInstance.interceptors.request.use((config) => {
+  config.baseURL = getApiBaseUrl();
+  return config;
+});
+
 // GraphQL Query Helper
-export async function graphqlQuery<T>(query: string, variables?: Record<string, any>): Promise<T> {
-  const response = await axiosInstance.post(GRAPHQL_ENDPOINT, {
+export async function graphqlQuery<T>(
+  query: string,
+  variables?: Record<string, unknown>,
+  endpointOverride?: string
+): Promise<T> {
+  const endpoint = endpointOverride ?? getGraphqlEndpoint();
+  const response = await axiosInstance.post(endpoint, {
     query,
     variables,
   });
@@ -54,6 +75,30 @@ export async function graphqlQuery<T>(query: string, variables?: Record<string, 
   }
 
   return response.data.data;
+}
+
+export async function testNodeConnection(baseUrl: string): Promise<NodeInfo> {
+  const cleanUrl = baseUrl.trim().replace(/\/+$/, '');
+  const query = `
+    query {
+      getNodeInfo {
+        nodeId
+        peerId
+        health
+        connectedPeers
+        discoveredPeers
+        uptimeSeconds
+        relayUrl
+        region
+      }
+    }
+  `;
+  const data = await graphqlQuery<{ getNodeInfo: NodeInfo }>(
+    query,
+    undefined,
+    `${cleanUrl}/graphql`
+  );
+  return data.getNodeInfo;
 }
 
 // Node Info
@@ -432,16 +477,243 @@ export async function dialPeer(peerId: string): Promise<{ success: boolean; mess
     }
   `;
 
-  const response = await axiosInstance.post('/graphql', {
-    query,
-    variables: { peerId },
+  const result = await graphqlQuery<{ dialPeer: { success: boolean; message: string } }>(query, {
+    peerId,
   });
+  return result.dialPeer;
+}
 
-  if (response.data.errors) {
-    throw new Error(response.data.errors[0].message);
-  }
+// Comprehensive Health Check (Storage, Network, Sync, Resilience, TTL)
+export interface HealthCheck {
+  status: string;
+  nodeId: string;
+  uptimeSeconds: number;
+  timestamp: string;
+  storage: {
+    healthy: boolean;
+    totalReads: number;
+    totalWrites: number;
+    cacheHitRate: number;
+    cacheSizeHot: number;
+    cacheSizeWarm: number;
+  };
+  network: {
+    healthy: boolean;
+    connectedPeers: number;
+    discoveredPeers: number;
+    bytesSent: number;
+    bytesReceived: number;
+  };
+  sync: {
+    healthy: boolean;
+    totalOperations: number;
+    conflictsResolved: number;
+    totalMerges: number;
+  };
+  resilience: {
+    healthy: boolean;
+    circuitBreakerTrips: number;
+    bannedPeers: number;
+  };
+  ttl: {
+    healthy: boolean;
+    keysWithTtl: number;
+    keysExpired: number;
+  };
+}
 
-  return response.data.data.dialPeer;
+export async function getHealth(): Promise<HealthCheck> {
+  const query = `
+    query {
+      getHealth {
+        status
+        nodeId
+        uptimeSeconds
+        timestamp
+        storage {
+          healthy
+          totalReads
+          totalWrites
+          cacheHitRate
+          cacheSizeHot
+          cacheSizeWarm
+        }
+        network {
+          healthy
+          connectedPeers
+          discoveredPeers
+          bytesSent
+          bytesReceived
+        }
+        sync {
+          healthy
+          totalOperations
+          conflictsResolved
+          totalMerges
+        }
+        resilience {
+          healthy
+          circuitBreakerTrips
+          bannedPeers
+        }
+        ttl {
+          healthy
+          keysWithTtl
+          keysExpired
+        }
+      }
+    }
+  `;
+  const data = await graphqlQuery<{ getHealth: HealthCheck }>(query);
+  return data.getHealth;
+}
+
+// Peer Mesh Summary & Details
+export interface PeerMeshSummary {
+  totalPeers: number;
+  connectedPeers: number;
+  idlePeers: number;
+  stalePeers: number;
+  bootstrapPeers: number;
+  peersWithAddress: number;
+  regions: { region: string; count: number }[];
+}
+
+export async function getPeerMeshSummary(): Promise<PeerMeshSummary> {
+  const query = `
+    query {
+      getPeerMeshSummary {
+        totalPeers
+        connectedPeers
+        idlePeers
+        stalePeers
+        bootstrapPeers
+        peersWithAddress
+        regions {
+          region
+          count
+        }
+      }
+    }
+  `;
+  const data = await graphqlQuery<{ getPeerMeshSummary: PeerMeshSummary }>(query);
+  return data.getPeerMeshSummary;
+}
+
+export interface PeerDetail {
+  peerId: string;
+  firstSeen: string;
+  lastSeen: string;
+  address?: string | null;
+  region?: string | null;
+  status: string;
+  failureCount: number;
+  isBootstrap: boolean;
+  supportsMqtt: boolean;
+  supportsStreams: boolean;
+}
+
+export async function getPeerDetails(): Promise<PeerDetail[]> {
+  const query = `
+    query {
+      getPeerDetails {
+        peerId
+        firstSeen
+        lastSeen
+        address
+        region
+        status
+        failureCount
+        isBootstrap
+        supportsMqtt
+        supportsStreams
+      }
+    }
+  `;
+  const data = await graphqlQuery<{ getPeerDetails: PeerDetail[] }>(query);
+  return data.getPeerDetails;
+}
+
+export interface NetworkResilienceSummary {
+  circuitBreaker: {
+    totalPeers: number;
+    closed: number;
+    open: number;
+    halfOpen: number;
+  };
+  reputation: {
+    totalPeers: number;
+    bannedPeers: number;
+    avgScore: number;
+    avgReliability: number;
+  };
+  bandwidth: {
+    totalUploaded: number;
+    totalDownloaded: number;
+    uploadAvailable?: number | null;
+    downloadAvailable?: number | null;
+    uploadLimitBps: number;
+    downloadLimitBps: number;
+  };
+}
+
+export async function getNetworkResilienceSummary(): Promise<NetworkResilienceSummary> {
+  const query = `
+    query {
+      getNetworkResilienceSummary {
+        circuitBreaker {
+          totalPeers
+          closed
+          open
+          halfOpen
+        }
+        reputation {
+          totalPeers
+          bannedPeers
+          avgScore
+          avgReliability
+        }
+        bandwidth {
+          totalUploaded
+          totalDownloaded
+          uploadAvailable
+          downloadAvailable
+          uploadLimitBps
+          downloadLimitBps
+        }
+      }
+    }
+  `;
+  const data = await graphqlQuery<{ getNetworkResilienceSummary: NetworkResilienceSummary }>(query);
+  return data.getNetworkResilienceSummary;
+}
+
+export interface BlobOperationRecord {
+  opId: string;
+  timestamp: string;
+  dbName: string;
+  key: string;
+  value: string;
+  storeType: string;
+  publicKey: string;
+}
+
+export async function getAllBlobOperations(limit = 25): Promise<BlobOperationRecord[]> {
+  const query = `
+    query($limit: Int) {
+      getAllBlobOperations(limit: $limit) {
+        opId
+        timestamp
+        dbName
+        key
+        value
+        storeType
+        publicKey
+      }
+    }
+  `;
+  const data = await graphqlQuery<{ getAllBlobOperations: BlobOperationRecord[] }>(query, { limit });
+  return data.getAllBlobOperations;
 }
 
 // AI Inference
