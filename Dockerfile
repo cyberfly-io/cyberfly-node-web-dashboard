@@ -18,6 +18,10 @@ RUN npm run build:prod
 
 # Stage 2: Serve with nginx
 FROM nginx:alpine
+RUN apk add --no-cache nodejs
+COPY --from=builder /app/node_modules/ws /opt/stream-signaling/node_modules/ws
+COPY server/signaling.mjs /opt/stream-signaling/signaling.mjs
+COPY --chmod=755 server/40-stream-signaling.sh /docker-entrypoint.d/40-stream-signaling.sh
 
 # Copy built assets from builder stage
 COPY --from=builder /app/dist /usr/share/nginx/html

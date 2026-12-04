@@ -1,8 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTheme } from '../context/ThemeContext';
 import {
-  initWasm,
-  getStreamingNode,
   getEndpointId,
   createStream,
   joinStream as joinStreamApi,
@@ -148,25 +146,26 @@ export default function VideoFileStreaming() {
 
   // Initialize WASM on mount
   useEffect(() => {
+    let active = true;
     const init = async () => {
       try {
         setIsLoading(true);
-        await initWasm();
-        await getStreamingNode();
         const id = await getEndpointId();
+        if (!active) return;
         setEndpointId(id);
         myEndpointIdRef.current = id;
         setIsInitialized(true);
       } catch (err) {
-        setError(`Failed to initialize: ${err}`);
+        if (active) setError(`Failed to initialize: ${err}`);
       } finally {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       }
     };
     
     init();
     
     return () => {
+      active = false;
       stopStreamRef.current?.();
       cleanup();
     };

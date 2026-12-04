@@ -1,8 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTheme } from '../context/ThemeContext';
 import {
-  initWasm,
-  getStreamingNode,
   getEndpointId,
   createStream,
   joinStream as joinStreamApi,
@@ -15,6 +13,9 @@ import {
   decodeWebRTCSignal,
 } from '../services/streaming';
 import type { QualityPreset, StreamEvent, WebRTCSignal } from '../services/streaming';
+
+import { openDashboardSignaling } from '../services/dashboard-signaling';
+import type { DashboardSignaling, SendSignal } from '../services/dashboard-signaling';
 
 interface Neighbor {
   id: string;
@@ -43,6 +44,10 @@ export default function LiveStreaming() {
   const [isWatching, setIsWatching] = useState(false);
   const [streamTicket, setStreamTicket] = useState('');
   const [joinTicket, setJoinTicket] = useState('');
+  const [relayTicket, setRelayTicket] = useState('');
+  const relayBase = import.meta.env.VITE_IROH_LIVE_RELAY_URL || 'http://localhost:4443/';
+  const relayViewer = new URL('./', relayBase);
+  relayViewer.searchParams.set('name', relayTicket.trim());
   const [broadcasterName, setBroadcasterName] = useState('Anonymous');
   const [quality, setQuality] = useState<QualityPreset>('medium');
   const [sourceType, setSourceType] = useState<'camera' | 'screen'>('camera');
@@ -58,6 +63,8 @@ export default function LiveStreaming() {
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const streamChannelRef = useRef<StreamChannel | null>(null);
   
+  const signalingRef = useRef<DashboardSignaling | null>(null);
+
   // WebRTC refs
   const peerConnectionsRef = useRef<Map<string, PeerConnectionInfo>>(new Map());
   const myEndpointIdRef = useRef<string>('');
@@ -67,7 +74,7 @@ export default function LiveStreaming() {
   const stopStreamRef = useRef<(() => void) | undefined>(undefined);
 
   // Handle WebRTC signaling messages
-  const handleWebRTCSignal = useCallback(async (signal: WebRTCSignal) => {
+  const handleWebRTCSignal = useCallback(async (signal: WebRTCSignal, reply?: SendSignal) => {
     console.log('[WebRTC] Received signal:', signal.type, 'from:', signal.from?.substring(0, 8));
     
     // Ignore messages from ourselves
@@ -83,6 +90,8 @@ export default function LiveStreaming() {
     const channel = streamChannelRef.current;
     if (!channel) return;
     
+    const send = reply ?? ((message: WebRTCSignal) => channel.broadcastSignal(message));
+
     switch (signal.type) {
       case 'webrtc-request-offer': {
         // Viewer is requesting an offer - broadcaster should respond
@@ -100,6 +109,15 @@ export default function LiveStreaming() {
         
         console.log('[WebRTC] Creating offer for peer:', signal.from?.substring(0, 8), 'tracks:', activeTracks.length);
         
+        const existing = peerConnectionsRef.current.get(signal.from);
+        if (existing) {
+          const offer = existing.pc.localDescription;
+          if (existing.pc.signalingState === 'have-local-offer' && offer) {
+            await send({ type: 'webrtc-offer', from: myEndpointIdRef.current, to: signal.from, sdp: offer.sdp });
+          }
+          return;
+        }
+
         // Create peer connection for this viewer
         const pc = createBroadcasterPeerConnection(
           mediaStreamRef.current,
@@ -111,7 +129,7 @@ export default function LiveStreaming() {
               to: signal.from,
               candidate: candidate.toJSON(),
             };
-            channel.broadcastSignal(iceSignal);
+            send(iceSignal).catch(error => console.warn('[WebRTC] Failed to send ICE candidate', error));
           },
           (state) => {
             setConnectionState(state);
@@ -130,11 +148,12 @@ export default function LiveStreaming() {
           to: signal.from,
           sdp: offer.sdp,
         };
-        await channel.broadcastSignal(offerSignal);
+        await send(offerSignal);
         break;
       }
       
       case 'webrtc-offer': {
+        if (peerConnectionsRef.current.has(signal.from)) return;
         // Received an offer - viewer should create answer
         console.log('[WebRTC] Received offer, creating answer');
         
@@ -143,7 +162,7 @@ export default function LiveStreaming() {
           (event) => {
             // Got remote track - attach to video element
             console.log('[WebRTC] Got remote track:', event.track.kind);
-            if (remoteVideoRef.current && event.streams[0]) {
+            if (remoteVideoRef.current && event.streams[0] && remoteVideoRef.current.srcObject !== event.streams[0]) {
               remoteVideoRef.current.srcObject = event.streams[0];
               remoteVideoRef.current.play().catch(e => 
                 console.log('[WebRTC] Auto-play blocked:', e)
@@ -158,7 +177,7 @@ export default function LiveStreaming() {
               to: signal.from,
               candidate: candidate.toJSON(),
             };
-            channel.broadcastSignal(iceSignal);
+            send(iceSignal).catch(error => console.warn('[WebRTC] Failed to send ICE candidate', error));
           },
           (state) => {
             setConnectionState(state);
@@ -190,7 +209,7 @@ export default function LiveStreaming() {
           to: signal.from,
           sdp: answer.sdp,
         };
-        await channel.broadcastSignal(answerSignal);
+        await send(answerSignal);
         break;
       }
       
@@ -304,6 +323,8 @@ export default function LiveStreaming() {
   }, [handleWebRTCSignal]);
 
   stopStreamRef.current = () => {
+    signalingRef.current?.close();
+    signalingRef.current = null;
     peerConnectionsRef.current.forEach((info) => {
       info.pc.close();
     });
@@ -346,25 +367,26 @@ export default function LiveStreaming() {
 
   // Initialize WASM on mount
   useEffect(() => {
+    let active = true;
     const init = async () => {
       try {
         setIsLoading(true);
-        await initWasm();
-        await getStreamingNode();
         const id = await getEndpointId();
+        if (!active) return;
         setEndpointId(id);
         myEndpointIdRef.current = id;
         setIsInitialized(true);
       } catch (err) {
-        setError(`Failed to initialize: ${err}`);
+        if (active) setError(`Failed to initialize: ${err}`);
       } finally {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       }
     };
     
     init();
     
     return () => {
+      active = false;
       stopStreamRef.current?.();
       cleanup();
     };
@@ -401,6 +423,9 @@ export default function LiveStreaming() {
       
       // Get ticket for sharing
       const ticket = channel.getTicket();
+      const signaling = await openDashboardSignaling('publish', ticket, myEndpointIdRef.current, handleWebRTCSignal, handleStreamEvent);
+      if (streamChannelRef.current !== channel) { signaling?.close(); return; }
+      signalingRef.current = signaling;
       setStreamTicket(ticket);
       console.log('[Broadcast] Stream created, ticket:', ticket.substring(0, 40) + '...');
       
@@ -421,11 +446,12 @@ export default function LiveStreaming() {
       (channel as unknown as { _presenceInterval: NodeJS.Timeout })._presenceInterval = presenceInterval;
       
     } catch (err) {
+      stopStreamRef.current?.();
       console.error('[Broadcast] Error:', err);
       setError(`Failed to start broadcast: ${err}`);
       setIsLoading(false);
     }
-  }, [quality, sourceType, broadcasterName, handleStreamEvent]);
+  }, [quality, sourceType, broadcasterName, handleStreamEvent, handleWebRTCSignal]);
 
   // Stop broadcasting
   const stopBroadcast = useCallback(() => {
@@ -466,6 +492,9 @@ export default function LiveStreaming() {
       // Listen for events (WebRTC signaling comes through gossip)
       channel.on('all', handleStreamEvent);
       
+      const signaling = await openDashboardSignaling('watch', ticket, myEndpointIdRef.current, handleWebRTCSignal, handleStreamEvent);
+      if (streamChannelRef.current !== channel) { signaling?.close(); return; }
+      signalingRef.current = signaling;
       // Send presence to announce ourselves
       await channel.sendPresence();
       
@@ -476,22 +505,27 @@ export default function LiveStreaming() {
       // Gossip needs time to establish mesh, so we retry until connected
       let retryCount = 0;
       const maxRetries = 10;
-      const retryInterval = setInterval(async () => {
+      const requestOffer = async () => {
         retryCount++;
         
         // Check if we already have a peer connection (offer received)
-        if (peerConnectionsRef.current.size > 0) {
+        const peers = [...peerConnectionsRef.current.values()];
+        if (peers.some(({ pc }) => pc.connectionState === 'connected')) {
           console.log('[Watch] WebRTC connection established, stopping retries');
           clearInterval(retryInterval);
           return;
         }
         
         if (retryCount > maxRetries) {
-          console.log('[Watch] Max retries reached, stopping');
+          stopStreamRef.current?.();
+          setError(peers.length
+            ? 'The broadcaster answered, but the media connection could not be established.'
+            : 'The broadcaster did not respond. Check that the stream is live and try joining again.');
           clearInterval(retryInterval);
           return;
         }
         
+        if (peers.length > 0) return;
         if (streamChannelRef.current) {
           console.log(`[Watch] Requesting WebRTC offer from broadcaster (attempt ${retryCount})...`);
           const requestSignal: WebRTCSignal = {
@@ -499,12 +533,15 @@ export default function LiveStreaming() {
             from: myEndpointIdRef.current,
           };
           try {
-            await streamChannelRef.current.broadcastSignal(requestSignal);
+            if (signaling && retryCount <= 2) await signaling.send(requestSignal);
+            else await streamChannelRef.current.broadcastSignal(requestSignal);
           } catch (err) {
             console.warn('[Watch] Failed to send request:', err);
           }
         }
-      }, 2000); // Retry every 2 seconds
+      };
+      const retryInterval = setInterval(requestOffer, 2000);
+      void requestOffer();
       
       // Store interval for cleanup
       (channel as unknown as { _retryInterval: NodeJS.Timeout })._retryInterval = retryInterval;
@@ -512,11 +549,12 @@ export default function LiveStreaming() {
       console.log('[Watch] Joined stream successfully, waiting for WebRTC connection');
       
     } catch (err) {
+      stopStreamRef.current?.();
       console.error('[Watch] Error:', err);
       setError(`Failed to join stream: ${err}`);
       setIsLoading(false);
     }
-  }, [joinTicket, broadcasterName, handleStreamEvent]);
+  }, [joinTicket, broadcasterName, handleStreamEvent, handleWebRTCSignal]);
 
   // Stop watching
   const stopWatching = useCallback(() => {
@@ -543,9 +581,23 @@ export default function LiveStreaming() {
       <div className="mb-8">
         <h1 className="text-3xl font-bold mb-2">Live Streaming</h1>
         <p className={`${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
-          P2P video/audio streaming with WebRTC (signaling via Iroh Gossip)
+          Stream live video and audio with WebRTC.
         </p>
       </div>
+
+      <details className="glass rounded-xl p-4 mb-6">
+        <summary className="cursor-pointer font-semibold">Stream through an iroh-live media relay</summary>
+        <p className="my-3 text-sm">The relay at {relayViewer.host} opens its own browser player or camera publisher.</p>
+        <label className="block text-sm">
+          iroh-live ticket or broadcast path
+          <input className="block w-full rounded border p-2 my-2 bg-transparent"
+            value={relayTicket} onChange={event => setRelayTicket(event.target.value)} />
+        </label>
+        <div className="flex gap-4">
+          {relayTicket.trim() && <a className="underline" href={relayViewer.href} target="_blank" rel="noreferrer">Watch on relay</a>}
+          <a className="underline" href={new URL('publish.html', relayViewer).href} target="_blank" rel="noreferrer">Publish on relay</a>
+        </div>
+      </details>
 
       {/* Status Card */}
       <div className={`glass rounded-xl p-6 mb-6 ${isDark ? 'bg-gray-800/50' : 'bg-white/50'}`}>
@@ -751,7 +803,7 @@ export default function LiveStreaming() {
                 </button>
               </div>
               <div className={`text-xs font-mono break-all ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>
-                {streamTicket.substring(0, 80)}...
+                {streamTicket}
               </div>
             </div>
           )}
@@ -785,6 +837,7 @@ export default function LiveStreaming() {
             isDark ? 'bg-gray-900' : 'bg-gray-100'
           }`}>
             <video
+              controls
               ref={remoteVideoRef}
               autoPlay
               playsInline
@@ -861,7 +914,7 @@ export default function LiveStreaming() {
           </div>
           <div className={`p-4 rounded-lg ${isDark ? 'bg-gray-700/50' : 'bg-gray-100'}`}>
             <h3 className={`font-medium mb-2 ${isDark ? 'text-gray-200' : 'text-gray-800'}`}>2. Share</h3>
-            <p>Share the ticket with viewers. They'll join the gossip network and receive WebRTC connection info.</p>
+            <p>Viewers paste your ticket to connect through this dashboard or iroh gossip.</p>
           </div>
           <div className={`p-4 rounded-lg ${isDark ? 'bg-gray-700/50' : 'bg-gray-100'}`}>
             <h3 className={`font-medium mb-2 ${isDark ? 'text-gray-200' : 'text-gray-800'}`}>3. Watch</h3>

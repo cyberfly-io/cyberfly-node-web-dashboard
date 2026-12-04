@@ -108,59 +108,33 @@ export interface QualityConstraints {
 
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
-let wasm: WasmModule | null = null;
-let wasmInitialized = false;
-let streamingNode: WasmStreamingNode | null = null;
+let modulePromise: Promise<WasmModule> | undefined;
+let nodePromise: Promise<WasmStreamingNode> | undefined;
 
-/**
- * Load the WASM module dynamically
- */
-async function loadWasmModule(): Promise<WasmModule> {
-  if (wasm) return wasm;
-  
-  const dynamicImport = new Function('url', 'return import(url)');
-  const module = await dynamicImport('/wasm/iroh_streaming.js');
-  wasm = module as WasmModule;
-  return wasm;
+function loadModule(): Promise<WasmModule> {
+  if (!modulePromise) {
+    const url = `${import.meta.env.BASE_URL}wasm/iroh_streaming.js`;
+    const importPublicModule = new Function('url', 'return import(url)') as (url: string) => Promise<WasmModule>;
+    modulePromise = importPublicModule(url).then(async module => {
+      await module.default();
+      return module;
+    }).catch(error => {
+      modulePromise = undefined;
+      throw error;
+    });
+  }
+  return modulePromise;
 }
 
-/**
- * Initialize the WASM module
- */
-export async function initWasm(): Promise<void> {
-  if (wasmInitialized) return;
-  
-  try {
-    console.log('[Streaming] Initializing WASM module...');
-    const module = await loadWasmModule();
-    await module.default();
-    wasmInitialized = true;
-    console.log('[Streaming] WASM module initialized');
-  } catch (error) {
-    console.error('[Streaming] Failed to initialize WASM:', error);
-    throw error;
+export function getStreamingNode(): Promise<WasmStreamingNode> {
+  if (!nodePromise) {
+    const pending = loadModule().then(module => module.StreamingNode.spawn());
+    nodePromise = pending;
+    pending.catch(() => {
+      if (nodePromise === pending) nodePromise = undefined;
+    });
   }
-}
-
-/**
- * Get or create the streaming node
- */
-export async function getStreamingNode(): Promise<WasmStreamingNode> {
-  if (!wasmInitialized) {
-    await initWasm();
-  }
-  
-  if (!streamingNode && wasm) {
-    console.log('[Streaming] Spawning streaming node...');
-    streamingNode = await wasm.StreamingNode.spawn();
-    console.log('[Streaming] Node spawned with ID:', streamingNode.endpoint_id());
-  }
-  
-  if (!streamingNode) {
-    throw new Error('Failed to create streaming node');
-  }
-  
-  return streamingNode;
+  return nodePromise;
 }
 
 /**
@@ -205,7 +179,8 @@ export class StreamChannel {
           console.log('[Streaming] reader.read() returned:', { done, hasValue: !!value });
           if (done) break;
           
-          const event = value as StreamEvent;
+          const event = value as StreamEvent & { endpoint_id?: string };
+          if (event.endpoint_id) event.endpointId = event.endpoint_id;
           console.log('[Streaming] Event received:', event.type, 'seq:', event.sequence);
           
           // Handle dedicated signal events
@@ -697,9 +672,14 @@ export function createViewerPeerConnection(
  * Clean up resources
  */
 export async function cleanup(): Promise<void> {
-  if (streamingNode) {
-    await streamingNode.shutdown();
-    streamingNode.free();
-    streamingNode = null;
+  const pending = nodePromise;
+  nodePromise = undefined;
+  const node = await pending?.catch(() => undefined);
+  if (node) {
+    try {
+      await node.shutdown();
+    } finally {
+      node.free();
+    }
   }
 }
