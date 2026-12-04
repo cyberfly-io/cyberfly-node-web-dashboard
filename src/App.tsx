@@ -16,7 +16,7 @@ import AllNodes from './components/AllNodes';
 import NodeDetails from './components/NodeDetails';
 import LiveStreaming from './components/LiveStreaming';
 import VideoFileStreaming from './components/VideoFileStreaming';
-import AIInference from './components/AIInference';
+import AIInference from './components/InferenceDashboard';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { KadenaWalletProvider, useKadenaWallet } from './context/KadenaWalletContext';
 

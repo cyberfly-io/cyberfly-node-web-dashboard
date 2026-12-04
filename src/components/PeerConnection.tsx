@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { dialPeer, getPeerDetails } from '../api/client';
+import { dialPeer, getPeerDetails, getDiscoveredPeers, getNodeInfo } from '../api/client';
 import { Network, X, Link, Info, RefreshCw, Zap } from 'lucide-react';
 
 export default function PeerConnection() {
-  const [peerId, setPeerId] = useState('');
+  const [peerId, setPeerId] = useState(() => new URLSearchParams(window.location.search).get('peer') ?? '');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<{ success: boolean; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -17,10 +17,26 @@ export default function PeerConnection() {
     retry: 0,
   });
 
+  const { data: localNode } = useQuery({ queryKey: ['nodeInfo'], queryFn: getNodeInfo });
+  const paths = useQuery({
+    queryKey: ['discoveredPeerPaths'],
+    queryFn: getDiscoveredPeers,
+    refetchInterval: 8000,
+    retry: false,
+  });
+  const invite = new URL(window.location.pathname, window.location.origin);
+  if (localNode) invite.searchParams.set('peer', localNode.peerId);
+
   const handleDialTarget = async (targetId: string) => {
     const clean = targetId.trim();
     if (!clean) {
       setError('Please enter a peer ID');
+      return;
+    }
+
+    if (clean.toLowerCase() === localNode?.peerId.toLowerCase()) {
+      setResult(null);
+      setError('This is the endpoint of the selected node. Choose a different peer.');
       return;
     }
 
@@ -35,6 +51,7 @@ export default function PeerConnection() {
         setPeerId('');
         queryClient.invalidateQueries({ queryKey: ['peerDetails'] });
         queryClient.invalidateQueries({ queryKey: ['peers'] });
+        queryClient.invalidateQueries({ queryKey: ['discoveredPeerPaths'] });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to connect to peer');
@@ -64,7 +81,7 @@ export default function PeerConnection() {
             </div>
             <div>
               <h2 className="text-2xl font-bold text-white">Connect to Peer</h2>
-              <p className="text-blue-100">Establish direct P2P connections via Iroh</p>
+              <p className="text-blue-100">Connect endpoints over Iroh</p>
             </div>
           </div>
         </div>
@@ -75,14 +92,27 @@ export default function PeerConnection() {
             <div className="space-y-2">
               <h3 className="font-semibold text-blue-900 dark:text-blue-100">About Peer Connections</h3>
               <p className="text-sm text-blue-800 dark:text-blue-200 leading-relaxed">
-                Enter a peer's EndpointId (public key) to establish a direct connection. This uses Iroh's 
-                hole-punching to create peer-to-peer connections.
+                Enter the remote endpoint’s public key. Iroh can connect directly or use an encrypted relay path.
               </p>
               <p className="text-sm text-blue-700 dark:text-blue-300 font-mono bg-blue-100 dark:bg-blue-900/40 px-2 py-1 rounded inline-block">
                 Format: 64-character hexadecimal string
               </p>
             </div>
           </div>
+
+          {localNode?.peerId && <label className="block text-sm font-medium">
+            Peer invitation link
+            <input readOnly value={invite.href} onFocus={e => e.currentTarget.select()}
+              className="block w-full my-2 rounded-lg border p-2 dark:bg-gray-800 font-mono text-xs" />
+            <span className="font-normal">Open this link in a dashboard configured for another node, then select Connect to Peer.</span>
+          </label>}
+
+          <section aria-label="Iroh connectivity" className="rounded-xl border p-4 dark:border-gray-700">
+            <h3 className="font-semibold">Iroh connectivity</h3>
+            {paths.isError ? <p role="alert">Peer connectivity could not be refreshed.</p> :
+              paths.data ? <p role="status">{paths.data.filter(peer => peer.connectionStatus === 'connected').length} with active paths · {paths.data.length} discovered</p> :
+              <p role="status">Checking peer paths…</p>}
+          </section>
 
           <form onSubmit={handleConnect} className="space-y-6">
             <div>
